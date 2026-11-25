@@ -1,7 +1,14 @@
-# Default-deny ingress for the whole namespace (the git Postgres already has
-# its own tighter policy; policies are additive). Ingress arrives from
-# Traefik (proxy ns) or from same-namespace pods (Forgejo <-> Postgres,
-# runner <-> Forgejo).
+# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
+# selecting it allows the traffic. So the namespace-wide policy below must
+# allow nothing; every opening is a separate per-app policy.
+# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+#
+# Already covered by their own policies (unchanged):
+#   forgejo-pg      -> postgresql/05-networkpolicy.yaml (5432 from forgejo + backup)
+#   forgejo-runner  -> forgejo-runner/03-networkpolicy.yaml (no ingress at all:
+#                      the dind daemon on :2375 is unauthenticated and must
+#                      stay unreachable from every other pod)
+#
 # NOTE: this namespace is deliberately NOT under a PSA enforce label — the
 # forgejo-runner needs a privileged dind sidecar. That makes the runner
 # root-equivalent for anyone who can create a repo + workflow, which is why
@@ -15,9 +22,37 @@ spec:
   podSelector: {}
   policyTypes:
     - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: forgejo-allow-ingress
+  namespace: git
+spec:
+  podSelector:
+    matchLabels:
+      app: forgejo
+  policyTypes:
+    - Ingress
   ingress:
     - from:
-        - podSelector: {}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: proxy
+          podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 2222
+    # The runner's egress policy allows forgejo:3000 directly; keep both sides
+    # in sync even though the runner currently uses the public URL.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: forgejo-runner
+      ports:
+        - protocol: TCP
+          port: 3000

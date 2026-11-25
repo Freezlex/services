@@ -1,0 +1,262 @@
+# Offsite backup to pCloud with restic (rclone is only the transport).
+#
+# Why restic instead of `rclone sync`:
+#   - sync is a mirror: a deletion, corruption or ransomware on the node is
+#     replicated offsite the next night. restic keeps a history of snapshots.
+#   - retention is per snapshot (`forget`), not per file age, so files that
+#     never change (git objects, media) are not deleted and re-uploaded.
+#   - encryption + deduplication are built in.
+#
+# Runs AFTER the local pg_dumpall CronJobs (03:15 matrix, 03:45 git) so the
+# fresh dumps are part of the snapshot.
+#
+#   1. export-secrets (init)  kubectl get secrets -A  -> tmpfs, never on disk
+#   2. rclone-bin     (init)  copies the rclone binary next to restic
+#   3. restic                 backup -> forget/prune -> (Sundays) check
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: offsite-backup-excludes
+  namespace: backups
+data:
+  excludes: |
+    # Live Postgres data dirs: not consistent while Postgres runs. The
+    # pg_dumpall dumps under /data/k8s/backups are the DB restore path.
+    /data/k8s/matrix/postgresql
+    /data/k8s/forgejo/postgresql
+    # dind image/layer store and CI cache: large, churny, reproducible.
+    /data/k8s/forgejo-runner/dind
+    /data/k8s/forgejo-runner/.cache
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: offsite-backup
+  namespace: backups
+spec:
+  schedule: "30 4 * * *"
+  concurrencyPolicy: Forbid
+  # The first run uploads everything and can take hours; don't start a
+  # second one late just because the window was missed.
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: offsite-backup
+        spec:
+          serviceAccountName: backup-secrets-reader
+          # The API token is projected by hand into export-secrets only, so
+          # the container that talks to the internet never holds it.
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          nodeSelector:
+            kubernetes.io/hostname: mako
+          priorityClassName: homelab-standard
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: export-secrets
+              # Any kubectl within one minor of the cluster works; this image
+              # is used because it ships a shell (registry.k8s.io/kubectl has none).
+              image: alpine/k8s:1.32.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  umask 077
+                  kubectl get secrets -A -o yaml > /staging/secrets.yaml
+                  # fail loudly on an empty/truncated export
+                  grep -q '^kind: List' /staging/secrets.yaml
+                  echo "Exported $(grep -c '^  kind: Secret' /staging/secrets.yaml) secrets"
+              env:
+                # kubectl wants a writable HOME for its discovery cache
+                - name: HOME
+                  value: /tmp
+              resources:
+                requests:
+                  memory: "64Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "256Mi"
+                  cpu: "250m"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: staging
+                  mountPath: /staging
+                - name: api-token
+                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+            - name: rclone-bin
+              image: rclone/rclone:1.69.1
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-c", "cp /usr/local/bin/rclone /tools/rclone"]
+              resources:
+                requests:
+                  memory: "16Mi"
+                  cpu: "10m"
+                limits:
+                  memory: "64Mi"
+                  cpu: "100m"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+          containers:
+            - name: restic
+              image: restic/restic:0.18.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  export PATH="/tools:$PATH"
+
+                  # First run only: create the repository.
+                  restic cat config >/dev/null 2>&1 || restic init
+                  # Clear locks left by a pod killed mid-run (stale ones only).
+                  restic unlock
+
+                  rc=0
+                  restic backup \
+                    --host mako --tag nightly \
+                    --exclude-file /etc/backup/excludes --exclude-caches \
+                    /data/k8s /etc/rancher/k3s /staging/secrets.yaml || rc=$?
+                  # 3 = snapshot created but some files were unreadable
+                  # (typically files that changed/vanished mid-run): warn only.
+                  if [ "$rc" -eq 3 ]; then
+                    echo "WARNING: incomplete snapshot, see errors above"
+                  elif [ "$rc" -ne 0 ]; then
+                    exit "$rc"
+                  fi
+
+                  # Retention is by snapshot, never by file age.
+                  restic forget --host mako --tag nightly \
+                    --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
+
+                  # Weekly structural check of the repository.
+                  if [ "$(date +%u)" = "7" ]; then restic check; fi
+
+                  restic snapshots --latest 3
+                  echo "Offsite backup OK"
+              env:
+                - name: RESTIC_REPOSITORY
+                  value: "rclone:pcloud:polarys-k8s-restic"
+                - name: RESTIC_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: offsite-backup-creds
+                      key: RESTIC_PASSWORD
+                - name: RESTIC_CACHE_DIR
+                  value: /cache
+                - name: RCLONE_CONFIG
+                  value: /config/rclone.conf
+                - name: TMPDIR
+                  value: /tmp
+              resources:
+                requests:
+                  memory: "256Mi"
+                  cpu: "100m"
+                limits:
+                  memory: "1Gi"
+                  cpu: "1000m"
+              securityContext:
+                # root + DAC_OVERRIDE: must read files owned by every app UID
+                # (999 postgres dumps, 991 synapse, 1000 forgejo, 845 factorio).
+                runAsUser: 0
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                  add: [DAC_OVERRIDE]
+              volumeMounts:
+                - name: data
+                  mountPath: /data/k8s
+                  readOnly: true
+                - name: k3s-config
+                  mountPath: /etc/rancher/k3s
+                  readOnly: true
+                - name: staging
+                  mountPath: /staging
+                  readOnly: true
+                - name: tools
+                  mountPath: /tools
+                  readOnly: true
+                - name: rclone-config
+                  mountPath: /config
+                  readOnly: true
+                - name: excludes
+                  mountPath: /etc/backup
+                  readOnly: true
+                - name: cache
+                  mountPath: /cache
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: backup-src-data-pvc
+                readOnly: true
+            - name: k3s-config
+              persistentVolumeClaim:
+                claimName: backup-src-k3s-pvc
+                readOnly: true
+            - name: staging
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Mi
+            - name: tools
+              emptyDir:
+                sizeLimit: 256Mi
+            - name: cache
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 1Gi
+            - name: rclone-config
+              secret:
+                secretName: offsite-backup-creds
+                defaultMode: 0400
+                items:
+                  - key: rclone.conf
+                    path: rclone.conf
+            - name: excludes
+              configMap:
+                name: offsite-backup-excludes
+            - name: api-token
+              projected:
+                defaultMode: 0400
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - key: ca.crt
+                          path: ca.crt
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef:
+                            fieldPath: metadata.namespace

@@ -1,3 +1,6 @@
+# `baseline` is kept on purpose: the backup pod reaches host directories
+# through PersistentVolumes (03-storage.yaml), not pod-level hostPath volumes,
+# which baseline forbids and would get the pod rejected at admission.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -5,4 +8,4 @@ metadata:
   labels:
     name: backups
     pod-security.kubernetes.io/enforce: baseline
-    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn: baseline

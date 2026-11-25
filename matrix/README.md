@@ -39,7 +39,7 @@ cat polarys.im.signing.key   # paste the whole file as MX_SIGNING_KEY
 ```
 
 Losing the signing key breaks federation identity — it is backed up offsite
-by the `secrets-export` job (see `global/offsite-backup/README.md`).
+by the `offsite-backup` job (see `global/offsite-backup/README.md`).
 
 For the MAS signing keys and encryption secret, run:
 

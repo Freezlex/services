@@ -21,8 +21,8 @@ done
 ## Backups
 
 - Local: nightly `pg_dumpall` per Postgres into `/data/k8s/backups/...` (14d retention).
-- Offsite: `global/offsite-backup/` syncs `/data/k8s` + `/etc/rancher/k3s` + all
-  Secrets to pCloud, encrypted with rclone crypt. Setup: `global/offsite-backup/README.md`.
+- Offsite: `global/offsite-backup/` backs up `/data/k8s` + `/etc/rancher/k3s` + all
+  Secrets to pCloud as encrypted, versioned restic snapshots. Setup: `global/offsite-backup/README.md`.
 
 ## Config changes
 

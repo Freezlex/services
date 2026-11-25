@@ -1,6 +1,11 @@
-# Default-deny ingress for the whole namespace. Legitimate ingress arrives
-# either from Traefik (proxy ns) or from other pods in this namespace
-# (Synapse <-> MAS <-> Postgres <-> LiveKit).
+# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
+# selecting it allows the traffic. So the namespace-wide policy below must
+# allow nothing; every opening is a separate per-app policy.
+# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+#
+# Already covered by its own policy (unchanged):
+#   postgres -> postgresql/05-networkpolicy.yaml (5432 from synapse, mas, pg-backup)
+#
 # Egress is intentionally left open: Synapse federation and MAS SMTP need
 # arbitrary internet destinations.
 apiVersion: networking.k8s.io/v1
@@ -12,9 +17,123 @@ spec:
   podSelector: {}
   policyTypes:
     - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: synapse-allow-ingress
+  namespace: matrix
+spec:
+  podSelector:
+    matchLabels:
+      app: synapse
+  policyTypes:
+    - Ingress
   ingress:
     - from:
-        - podSelector: {}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: proxy
+          podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 8008
+    # MAS -> Synapse (http://synapse:8008, see mas/00-config.yaml)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: mas
+      ports:
+        - protocol: TCP
+          port: 8008
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mas-allow-ingress
+  namespace: matrix
+spec:
+  podSelector:
+    matchLabels:
+      app: mas
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: proxy
+          podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Synapse -> MAS (token introspection / account management).
+    # 8081 (health) is only hit by kubelet probes and needs no rule.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: synapse
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: livekit-allow-ingress
+  namespace: matrix
+spec:
+  podSelector:
+    matchLabels:
+      app: livekit
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: proxy
+          podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 7880
+    # WebRTC media does NOT go through Traefik: clients hit the lk-media
+    # LoadBalancer directly, so the source is an arbitrary client IP (or the
+    # node IP when the Service uses externalTrafficPolicy: Cluster).
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 7881
+        - protocol: UDP
+          port: 7882
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: livekit-jwt-from-traefik
+  namespace: matrix
+spec:
+  podSelector:
+    matchLabels:
+      app: livekit-jwt
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: proxy
+          podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 8080

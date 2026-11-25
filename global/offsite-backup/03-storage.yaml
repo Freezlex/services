@@ -1,0 +1,85 @@
+# Read-only views of the host directories to back up, exposed as PVs like the
+# rest of the repo (and so the namespace can stay under PSA `baseline`).
+# `type: Directory` (not DirectoryOrCreate): a wrong path must fail loudly
+# instead of silently backing up an empty directory.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: backup-src-data-pv
+  labels:
+    app: offsite-backup
+spec:
+  capacity:
+    storage: 1Gi # cosmetic for hostPath
+  accessModes:
+    - ReadOnlyMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  claimRef:
+    name: backup-src-data-pvc
+    namespace: backups
+  hostPath:
+    path: /data/k8s
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: ["mako"]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-src-data-pvc
+  namespace: backups
+spec:
+  accessModes:
+    - ReadOnlyMany
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: local-storage
+  volumeName: backup-src-data-pv
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: backup-src-k3s-pv
+  labels:
+    app: offsite-backup
+spec:
+  capacity:
+    storage: 1Gi # cosmetic for hostPath
+  accessModes:
+    - ReadOnlyMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  claimRef:
+    name: backup-src-k3s-pvc
+    namespace: backups
+  hostPath:
+    path: /etc/rancher/k3s
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: ["mako"]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-src-k3s-pvc
+  namespace: backups
+spec:
+  accessModes:
+    - ReadOnlyMany
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: local-storage
+  volumeName: backup-src-k3s-pv
