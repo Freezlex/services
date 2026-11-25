@@ -39,3 +39,18 @@ spec:
               - 192.168.0.0/16
               - 169.254.0.0/16
               - 100.64.0.0/10
+    # git.polarys.im resolves to the MetalLB VIP, which kube-proxy rewrites to
+    # the Traefik pod. Both forms are listed because the policy may be
+    # evaluated before or after that rewrite; the ranges above exclude both.
+    - to:
+        - ipBlock:
+            cidr: 192.168.1.200/32
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: proxy
+          podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 443

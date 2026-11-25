@@ -31,12 +31,16 @@ metadata:
   name: lk-media
   namespace: matrix
   annotations:
-    metallb.io/loadBalancerIPs: 192.168.1.200
-    metallb.io/allow-shared-ip: homelab-vip
+    # Own IP, not shared with Traefik (.200): MetalLB only lets two Services
+    # share an IP under externalTrafficPolicy: Local when they select the same
+    # pods. Rule of thumb: anything that bypasses Traefik takes the next free
+    # IP of the pool (.201-.210) + one port-forward on the router.
+    # Router: forward 7881/tcp and 7882/udp to this IP.
+    # If LIVEKIT_NODE_IP (matrix secret) is a LAN address, it must be this one.
+    metallb.io/loadBalancerIPs: 192.168.1.201
 spec:
   type: LoadBalancer
-  # Single node: the livekit pod is pinned to mako, so Local is safe and
-  # preserves client IPs for TURN/ICE.
+  # Single node: the livekit pod is pinned to mako, so Local is safe.
   externalTrafficPolicy: Local
   selector:
     app: livekit

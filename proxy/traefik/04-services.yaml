@@ -4,8 +4,9 @@ metadata:
   name: traefik
   namespace: proxy
   annotations:
+    # Sole owner of this IP. New TCP/UDP services routed through Traefik only
+    # need an entrypoint + a port below + an IngressRouteTCP/UDP.
     metallb.io/loadBalancerIPs: 192.168.1.200
-    metallb.io/allow-shared-ip: homelab-vip
 spec:
   type: LoadBalancer
   # Single node: Traefik is pinned to mako (the node that advertises the
