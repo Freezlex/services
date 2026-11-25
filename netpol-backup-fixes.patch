@@ -1,0 +1,1426 @@
+From 770de73db9f854745f555e52a699deaba417fcfb Mon Sep 17 00:00:00 2001
+From: 5t4rm9m0 <git@julien-ivs.com>
+Date: Wed, 25 Nov 2026 15:20:44 +0100
+Subject: [PATCH 1/2] fix: make NetworkPolicies actually restrictive, replace
+ rclone mirror with restic backup
+
+NetworkPolicy
+- namespace policies are now a true default-deny; openings are per-app
+  (Traefik pod only, not the whole proxy namespace)
+- restores the isolation of both Postgres and of the runner's dind :2375,
+  which the previous namespace-wide allow overrode (policies are a union)
+- allow WebRTC media (7881/tcp, 7882/udp) to LiveKit from clients
+- no egress for the static nginx and whoami
+
+Offsite backup
+- single restic CronJob (snapshots, dedup, encryption, keep 7d/4w/6m)
+  instead of rclone sync + delete --min-age
+- host dirs via PVs so the pod passes PSA baseline (pod hostPath is rejected)
+- secrets export goes to tmpfs, API token only in the export init container
+- exclude live Postgres dirs and the dind store
+
+---
+ README.md                                     |   4 +-
+ games/01-networkpolicy.yaml                   |  23 +-
+ git/02-networkpolicy.yaml                     |  45 ++-
+ global/offsite-backup/00-namespace.yaml       |   5 +-
+ .../offsite-backup/01-secrets.template.yaml   |  28 +-
+ global/offsite-backup/02-rbac.yaml            |   8 +-
+ global/offsite-backup/03-cronjobs.yaml        | 153 ----------
+ global/offsite-backup/03-storage.yaml         |  85 ++++++
+ global/offsite-backup/04-cronjob.yaml         | 262 ++++++++++++++++++
+ global/offsite-backup/04-networkpolicy.yaml   |   9 -
+ global/offsite-backup/05-networkpolicy.yaml   |  36 +++
+ global/offsite-backup/README.md               | 121 +++++---
+ k8s/02-networkpolicy.yaml                     |  23 +-
+ matrix/01-secrets.template.yaml               |   4 +-
+ matrix/02-networkpolicy.yaml                  | 127 ++++++++-
+ matrix/README.md                              |   2 +-
+ proxy/02-networkpolicy.yaml                   |  63 ++++-
+ wk/01-networkpolicy.yaml                      |  36 ++-
+ 18 files changed, 796 insertions(+), 238 deletions(-)
+ delete mode 100644 global/offsite-backup/03-cronjobs.yaml
+ create mode 100644 global/offsite-backup/03-storage.yaml
+ create mode 100644 global/offsite-backup/04-cronjob.yaml
+ delete mode 100644 global/offsite-backup/04-networkpolicy.yaml
+ create mode 100644 global/offsite-backup/05-networkpolicy.yaml
+
+diff --git a/README.md b/README.md
+index ec48455..4d4c92a 100644
+--- a/README.md
++++ b/README.md
+@@ -21,8 +21,8 @@ done
+ ## Backups
+ 
+ - Local: nightly `pg_dumpall` per Postgres into `/data/k8s/backups/...` (14d retention).
+-- Offsite: `global/offsite-backup/` syncs `/data/k8s` + `/etc/rancher/k3s` + all
+-  Secrets to pCloud, encrypted with rclone crypt. Setup: `global/offsite-backup/README.md`.
++- Offsite: `global/offsite-backup/` backs up `/data/k8s` + `/etc/rancher/k3s` + all
++  Secrets to pCloud as encrypted, versioned restic snapshots. Setup: `global/offsite-backup/README.md`.
+ 
+ ## Config changes
+ 
+diff --git a/games/01-networkpolicy.yaml b/games/01-networkpolicy.yaml
+index dc7b8ca..8848201 100644
+--- a/games/01-networkpolicy.yaml
++++ b/games/01-networkpolicy.yaml
+@@ -1,3 +1,7 @@
++# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
++# selecting it allows the traffic. So the namespace-wide policy below must
++# allow nothing; every opening is a separate per-app policy.
++# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+ metadata:
+@@ -7,9 +11,26 @@ spec:
+   podSelector: {}
+   policyTypes:
+     - Ingress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: factorio-from-traefik
++  namespace: games
++spec:
++  podSelector:
++    matchLabels:
++      app: factorio
++  policyTypes:
++    - Ingress
+   ingress:
+     - from:
+-        - podSelector: {}
+         - namespaceSelector:
+             matchLabels:
+               kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: UDP
++          port: 34197
+diff --git a/git/02-networkpolicy.yaml b/git/02-networkpolicy.yaml
+index 2b0f295..f0ef25f 100644
+--- a/git/02-networkpolicy.yaml
++++ b/git/02-networkpolicy.yaml
+@@ -1,7 +1,14 @@
+-# Default-deny ingress for the whole namespace (the git Postgres already has
+-# its own tighter policy; policies are additive). Ingress arrives from
+-# Traefik (proxy ns) or from same-namespace pods (Forgejo <-> Postgres,
+-# runner <-> Forgejo).
++# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
++# selecting it allows the traffic. So the namespace-wide policy below must
++# allow nothing; every opening is a separate per-app policy.
++# Kubelet probes are not affected (traffic from the pod's own node is allowed).
++#
++# Already covered by their own policies (unchanged):
++#   forgejo-pg      -> postgresql/05-networkpolicy.yaml (5432 from forgejo + backup)
++#   forgejo-runner  -> forgejo-runner/03-networkpolicy.yaml (no ingress at all:
++#                      the dind daemon on :2375 is unauthenticated and must
++#                      stay unreachable from every other pod)
++#
+ # NOTE: this namespace is deliberately NOT under a PSA enforce label — the
+ # forgejo-runner needs a privileged dind sidecar. That makes the runner
+ # root-equivalent for anyone who can create a repo + workflow, which is why
+@@ -15,9 +22,37 @@ spec:
+   podSelector: {}
+   policyTypes:
+     - Ingress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: forgejo-allow-ingress
++  namespace: git
++spec:
++  podSelector:
++    matchLabels:
++      app: forgejo
++  policyTypes:
++    - Ingress
+   ingress:
+     - from:
+-        - podSelector: {}
+         - namespaceSelector:
+             matchLabels:
+               kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 3000
++        - protocol: TCP
++          port: 2222
++    # The runner's egress policy allows forgejo:3000 directly; keep both sides
++    # in sync even though the runner currently uses the public URL.
++    - from:
++        - podSelector:
++            matchLabels:
++              app: forgejo-runner
++      ports:
++        - protocol: TCP
++          port: 3000
+diff --git a/global/offsite-backup/00-namespace.yaml b/global/offsite-backup/00-namespace.yaml
+index 93a9612..97ea970 100644
+--- a/global/offsite-backup/00-namespace.yaml
++++ b/global/offsite-backup/00-namespace.yaml
+@@ -1,3 +1,6 @@
++# `baseline` is kept on purpose: the backup pod reaches host directories
++# through PersistentVolumes (03-storage.yaml), not pod-level hostPath volumes,
++# which baseline forbids and would get the pod rejected at admission.
+ apiVersion: v1
+ kind: Namespace
+ metadata:
+@@ -5,4 +8,4 @@ metadata:
+   labels:
+     name: backups
+     pod-security.kubernetes.io/enforce: baseline
+-    pod-security.kubernetes.io/warn: restricted
++    pod-security.kubernetes.io/warn: baseline
+diff --git a/global/offsite-backup/01-secrets.template.yaml b/global/offsite-backup/01-secrets.template.yaml
+index 826d086..f2261d8 100644
+--- a/global/offsite-backup/01-secrets.template.yaml
++++ b/global/offsite-backup/01-secrets.template.yaml
+@@ -1,5 +1,4 @@
+-# This file is listed in .gitignore and must NEVER be committed.
+-# Copy it, fill in real values, then apply:
++# The filled-in copy (01-secrets.yaml) is gitignored and must NEVER be committed.
+ #   cp global/offsite-backup/01-secrets.template.yaml global/offsite-backup/01-secrets.yaml
+ #   kubectl apply -f global/offsite-backup/01-secrets.yaml
+ #
+@@ -7,23 +6,24 @@
+ apiVersion: v1
+ kind: Secret
+ metadata:
+-  name: pcloud-rclone-config
++  name: offsite-backup-creds
+   namespace: backups
+ type: Opaque
+ stringData:
++  # Encrypts the whole restic repository (client-side; pCloud only ever sees
++  # ciphertext). Generate with: openssl rand -base64 32
++  #
++  # !! KEEP A COPY OUTSIDE THE CLUSTER (password manager, paper) !!
++  # This Secret is itself inside the backup, so if the node is lost and this
++  # is the only copy, the backup can never be decrypted.
++  RESTIC_PASSWORD: "CHANGE_ME"
++
++  # No rclone `crypt` remote any more: restic does the encryption.
+   rclone.conf: |
+     [pcloud]
+     type = pcloud
+-    # Obtain with: docker run --rm -it -v ~/.config/rclone:/config/rclone rclone/rclone authorize "pcloud"
++    # Obtain with: docker run --rm -it rclone/rclone authorize "pcloud"
+     # then paste the whole token JSON below.
+     token = {"access_token":"CHANGE_ME","token_type":"bearer","expiry":"0001-01-01T00:00:00Z"}
+-
+-    # Everything is encrypted client-side before it leaves the node.
+-    # Generate both passwords with: openssl rand -base64 32
+-    [pcloud-crypt]
+-    type = crypt
+-    remote = pcloud:polarys-k8s-backups
+-    password = CHANGE_ME
+-    password2 = CHANGE_ME
+-    filename_encryption = standard
+-    directory_name_encryption = true
++    # EU accounts need:
++    # hostname = eapi.pcloud.com
+diff --git a/global/offsite-backup/02-rbac.yaml b/global/offsite-backup/02-rbac.yaml
+index bffee26..456f4c6 100644
+--- a/global/offsite-backup/02-rbac.yaml
++++ b/global/offsite-backup/02-rbac.yaml
+@@ -1,11 +1,13 @@
+-# The secrets-export CronJob dumps all Secrets (they live only in etcd, and the
+-# repo must be able to rebuild the cluster). This is the one workload allowed
+-# to read every Secret — keep it in the `backups` namespace, nothing else uses it.
++# The offsite-backup CronJob exports all Secrets (they live only in the k3s
++# datastore, and the repo alone cannot rebuild the cluster without them).
++# This is the one workload allowed to read every Secret. The token is mounted
++# ONLY into the short-lived `export-secrets` init container (see 04-cronjob.yaml).
+ apiVersion: v1
+ kind: ServiceAccount
+ metadata:
+   name: backup-secrets-reader
+   namespace: backups
++automountServiceAccountToken: false
+ ---
+ kind: ClusterRole
+ apiVersion: rbac.authorization.k8s.io/v1
+diff --git a/global/offsite-backup/03-cronjobs.yaml b/global/offsite-backup/03-cronjobs.yaml
+deleted file mode 100644
+index b89f01f..0000000
+--- a/global/offsite-backup/03-cronjobs.yaml
++++ /dev/null
+@@ -1,153 +0,0 @@
+-# Offsite backup to pCloud (encrypted with rclone crypt before upload).
+-#
+-# Runs AFTER the local pg_dumpall CronJobs (03:15 matrix, 03:45 git) so the
+-# consistent SQL dumps are included in the sync.
+-#
+-#   04:00  secrets-export  -> /data/k8s/backups/k8s/secrets-<ts>.yaml
+-#   04:30  offsite-sync    -> rclone sync /data/k8s + /etc/rancher/k3s to pcloud-crypt:
+-#
+-# /data/k8s contains everything app-level: Forgejo data, Synapse data + media,
+-# both Postgres data dirs, Traefik acme.json, both backup dirs, the runner.
+-# The raw Postgres dirs are NOT a consistent snapshot on their own — the
+-# pg_dumpall dumps under /data/k8s/backups are; both are shipped.
+-apiVersion: batch/v1
+-kind: CronJob
+-metadata:
+-  name: secrets-export
+-  namespace: backups
+-spec:
+-  schedule: "0 4 * * *"
+-  concurrencyPolicy: Forbid
+-  successfulJobsHistoryLimit: 3
+-  failedJobsHistoryLimit: 3
+-  jobTemplate:
+-    spec:
+-      backoffLimit: 2
+-      template:
+-        metadata:
+-          labels:
+-            app: secrets-export
+-        spec:
+-          serviceAccountName: backup-secrets-reader
+-          nodeSelector:
+-            kubernetes.io/hostname: mako
+-          priorityClassName: homelab-standard
+-          restartPolicy: OnFailure
+-          securityContext:
+-            seccompProfile:
+-              type: RuntimeDefault
+-          containers:
+-            - name: export
+-              image: bitnami/kubectl:1.32.0
+-              imagePullPolicy: IfNotPresent
+-              command:
+-                - /bin/sh
+-                - -c
+-                - |
+-                  set -eu
+-                  mkdir -p /backup/k8s
+-                  TS=$(date +%Y%m%d-%H%M%S)
+-                  OUT="/backup/k8s/secrets-${TS}.yaml"
+-                  kubectl get secrets -A -o yaml > "$OUT"
+-                  # keep 14 days of secret exports locally
+-                  find /backup/k8s -name 'secrets-*.yaml' -mtime +14 -delete
+-                  echo "Exported secrets to ${OUT}: $(du -h "$OUT" | cut -f1)"
+-              resources:
+-                requests:
+-                  memory: "64Mi"
+-                  cpu: "50m"
+-                limits:
+-                  memory: "256Mi"
+-                  cpu: "250m"
+-              securityContext:
+-                allowPrivilegeEscalation: false
+-              volumeMounts:
+-                - name: data
+-                  mountPath: /backup
+-          volumes:
+-            - name: data
+-              hostPath:
+-                path: /data/k8s/backups
+-                type: Directory
+----
+-apiVersion: batch/v1
+-kind: CronJob
+-metadata:
+-  name: offsite-sync
+-  namespace: backups
+-spec:
+-  schedule: "30 4 * * *"
+-  concurrencyPolicy: Forbid
+-  successfulJobsHistoryLimit: 3
+-  failedJobsHistoryLimit: 3
+-  jobTemplate:
+-    spec:
+-      backoffLimit: 2
+-      template:
+-        metadata:
+-          labels:
+-            app: offsite-sync
+-        spec:
+-          # No Kubernetes API needed for the sync itself.
+-          automountServiceAccountToken: false
+-          nodeSelector:
+-            kubernetes.io/hostname: mako
+-          priorityClassName: homelab-standard
+-          restartPolicy: OnFailure
+-          securityContext:
+-            seccompProfile:
+-              type: RuntimeDefault
+-          containers:
+-            - name: rclone
+-              image: rclone/rclone:1.69.1
+-              imagePullPolicy: IfNotPresent
+-              command:
+-                - /bin/sh
+-                - -c
+-                - |
+-                  set -eu
+-                  echo "Syncing /data/k8s to pcloud (encrypted)..."
+-                  rclone sync /data/k8s pcloud-crypt:k8s \
+-                    --transfers 4 --checkers 8 --create-empty-src-dirs
+-                  echo "Syncing /etc/rancher/k3s to pcloud (encrypted)..."
+-                  rclone sync /etc/rancher/k3s pcloud-crypt:etc-rancher-k3s \
+-                    --transfers 4 --checkers 8 --create-empty-src-dirs
+-                  # Retention: drop offsite copies older than 30 days.
+-                  rclone delete pcloud-crypt:k8s --min-age 30d --recursive || true
+-                  rclone delete pcloud-crypt:etc-rancher-k3s --min-age 30d --recursive || true
+-                  echo "Offsite backup OK"
+-              env:
+-                - name: RCLONE_CONFIG
+-                  value: /config/rclone.conf
+-              resources:
+-                requests:
+-                  memory: "128Mi"
+-                  cpu: "50m"
+-                limits:
+-                  memory: "512Mi"
+-                  cpu: "500m"
+-              securityContext:
+-                allowPrivilegeEscalation: false
+-              volumeMounts:
+-                - name: rclone-config
+-                  mountPath: /config/rclone.conf
+-                  subPath: rclone.conf
+-                  readOnly: true
+-                - name: data
+-                  mountPath: /data/k8s
+-                  readOnly: true
+-                - name: k3s-config
+-                  mountPath: /etc/rancher/k3s
+-                  readOnly: true
+-          volumes:
+-            - name: rclone-config
+-              secret:
+-                secretName: pcloud-rclone-config
+-            - name: data
+-              hostPath:
+-                path: /data/k8s
+-                type: Directory
+-            - name: k3s-config
+-              hostPath:
+-                path: /etc/rancher/k3s
+-                type: Directory
+diff --git a/global/offsite-backup/03-storage.yaml b/global/offsite-backup/03-storage.yaml
+new file mode 100644
+index 0000000..b74e1e4
+--- /dev/null
++++ b/global/offsite-backup/03-storage.yaml
+@@ -0,0 +1,85 @@
++# Read-only views of the host directories to back up, exposed as PVs like the
++# rest of the repo (and so the namespace can stay under PSA `baseline`).
++# `type: Directory` (not DirectoryOrCreate): a wrong path must fail loudly
++# instead of silently backing up an empty directory.
++apiVersion: v1
++kind: PersistentVolume
++metadata:
++  name: backup-src-data-pv
++  labels:
++    app: offsite-backup
++spec:
++  capacity:
++    storage: 1Gi # cosmetic for hostPath
++  accessModes:
++    - ReadOnlyMany
++  persistentVolumeReclaimPolicy: Retain
++  storageClassName: local-storage
++  claimRef:
++    name: backup-src-data-pvc
++    namespace: backups
++  hostPath:
++    path: /data/k8s
++    type: Directory
++  nodeAffinity:
++    required:
++      nodeSelectorTerms:
++        - matchExpressions:
++            - key: kubernetes.io/hostname
++              operator: In
++              values: ["mako"]
++---
++apiVersion: v1
++kind: PersistentVolumeClaim
++metadata:
++  name: backup-src-data-pvc
++  namespace: backups
++spec:
++  accessModes:
++    - ReadOnlyMany
++  resources:
++    requests:
++      storage: 1Gi
++  storageClassName: local-storage
++  volumeName: backup-src-data-pv
++---
++apiVersion: v1
++kind: PersistentVolume
++metadata:
++  name: backup-src-k3s-pv
++  labels:
++    app: offsite-backup
++spec:
++  capacity:
++    storage: 1Gi # cosmetic for hostPath
++  accessModes:
++    - ReadOnlyMany
++  persistentVolumeReclaimPolicy: Retain
++  storageClassName: local-storage
++  claimRef:
++    name: backup-src-k3s-pvc
++    namespace: backups
++  hostPath:
++    path: /etc/rancher/k3s
++    type: Directory
++  nodeAffinity:
++    required:
++      nodeSelectorTerms:
++        - matchExpressions:
++            - key: kubernetes.io/hostname
++              operator: In
++              values: ["mako"]
++---
++apiVersion: v1
++kind: PersistentVolumeClaim
++metadata:
++  name: backup-src-k3s-pvc
++  namespace: backups
++spec:
++  accessModes:
++    - ReadOnlyMany
++  resources:
++    requests:
++      storage: 1Gi
++  storageClassName: local-storage
++  volumeName: backup-src-k3s-pv
+diff --git a/global/offsite-backup/04-cronjob.yaml b/global/offsite-backup/04-cronjob.yaml
+new file mode 100644
+index 0000000..0577b7f
+--- /dev/null
++++ b/global/offsite-backup/04-cronjob.yaml
+@@ -0,0 +1,262 @@
++# Offsite backup to pCloud with restic (rclone is only the transport).
++#
++# Why restic instead of `rclone sync`:
++#   - sync is a mirror: a deletion, corruption or ransomware on the node is
++#     replicated offsite the next night. restic keeps a history of snapshots.
++#   - retention is per snapshot (`forget`), not per file age, so files that
++#     never change (git objects, media) are not deleted and re-uploaded.
++#   - encryption + deduplication are built in.
++#
++# Runs AFTER the local pg_dumpall CronJobs (03:15 matrix, 03:45 git) so the
++# fresh dumps are part of the snapshot.
++#
++#   1. export-secrets (init)  kubectl get secrets -A  -> tmpfs, never on disk
++#   2. rclone-bin     (init)  copies the rclone binary next to restic
++#   3. restic                 backup -> forget/prune -> (Sundays) check
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: offsite-backup-excludes
++  namespace: backups
++data:
++  excludes: |
++    # Live Postgres data dirs: not consistent while Postgres runs. The
++    # pg_dumpall dumps under /data/k8s/backups are the DB restore path.
++    /data/k8s/matrix/postgresql
++    /data/k8s/forgejo/postgresql
++    # dind image/layer store and CI cache: large, churny, reproducible.
++    /data/k8s/forgejo-runner/dind
++    /data/k8s/forgejo-runner/.cache
++---
++apiVersion: batch/v1
++kind: CronJob
++metadata:
++  name: offsite-backup
++  namespace: backups
++spec:
++  schedule: "30 4 * * *"
++  concurrencyPolicy: Forbid
++  # The first run uploads everything and can take hours; don't start a
++  # second one late just because the window was missed.
++  startingDeadlineSeconds: 3600
++  successfulJobsHistoryLimit: 3
++  failedJobsHistoryLimit: 3
++  jobTemplate:
++    spec:
++      backoffLimit: 1
++      template:
++        metadata:
++          labels:
++            app: offsite-backup
++        spec:
++          serviceAccountName: backup-secrets-reader
++          # The API token is projected by hand into export-secrets only, so
++          # the container that talks to the internet never holds it.
++          automountServiceAccountToken: false
++          enableServiceLinks: false
++          nodeSelector:
++            kubernetes.io/hostname: mako
++          priorityClassName: homelab-standard
++          restartPolicy: Never
++          securityContext:
++            seccompProfile:
++              type: RuntimeDefault
++          initContainers:
++            - name: export-secrets
++              # Any kubectl within one minor of the cluster works; this image
++              # is used because it ships a shell (registry.k8s.io/kubectl has none).
++              image: alpine/k8s:1.32.0
++              imagePullPolicy: IfNotPresent
++              command:
++                - /bin/sh
++                - -c
++                - |
++                  set -eu
++                  umask 077
++                  kubectl get secrets -A -o yaml > /staging/secrets.yaml
++                  # fail loudly on an empty/truncated export
++                  grep -q '^kind: List' /staging/secrets.yaml
++                  echo "Exported $(grep -c '^  kind: Secret' /staging/secrets.yaml) secrets"
++              env:
++                # kubectl wants a writable HOME for its discovery cache
++                - name: HOME
++                  value: /tmp
++              resources:
++                requests:
++                  memory: "64Mi"
++                  cpu: "50m"
++                limits:
++                  memory: "256Mi"
++                  cpu: "250m"
++              securityContext:
++                allowPrivilegeEscalation: false
++                readOnlyRootFilesystem: true
++                capabilities:
++                  drop: [ALL]
++              volumeMounts:
++                - name: staging
++                  mountPath: /staging
++                - name: api-token
++                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
++                  readOnly: true
++                - name: tmp
++                  mountPath: /tmp
++            - name: rclone-bin
++              image: rclone/rclone:1.69.1
++              imagePullPolicy: IfNotPresent
++              command: ["/bin/sh", "-c", "cp /usr/local/bin/rclone /tools/rclone"]
++              resources:
++                requests:
++                  memory: "16Mi"
++                  cpu: "10m"
++                limits:
++                  memory: "64Mi"
++                  cpu: "100m"
++              securityContext:
++                allowPrivilegeEscalation: false
++                readOnlyRootFilesystem: true
++                capabilities:
++                  drop: [ALL]
++              volumeMounts:
++                - name: tools
++                  mountPath: /tools
++          containers:
++            - name: restic
++              image: restic/restic:0.18.0
++              imagePullPolicy: IfNotPresent
++              command:
++                - /bin/sh
++                - -c
++                - |
++                  set -eu
++                  export PATH="/tools:$PATH"
++
++                  # First run only: create the repository.
++                  restic cat config >/dev/null 2>&1 || restic init
++                  # Clear locks left by a pod killed mid-run (stale ones only).
++                  restic unlock
++
++                  rc=0
++                  restic backup \
++                    --host mako --tag nightly \
++                    --exclude-file /etc/backup/excludes --exclude-caches \
++                    /data/k8s /etc/rancher/k3s /staging/secrets.yaml || rc=$?
++                  # 3 = snapshot created but some files were unreadable
++                  # (typically files that changed/vanished mid-run): warn only.
++                  if [ "$rc" -eq 3 ]; then
++                    echo "WARNING: incomplete snapshot, see errors above"
++                  elif [ "$rc" -ne 0 ]; then
++                    exit "$rc"
++                  fi
++
++                  # Retention is by snapshot, never by file age.
++                  restic forget --host mako --tag nightly \
++                    --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
++
++                  # Weekly structural check of the repository.
++                  if [ "$(date +%u)" = "7" ]; then restic check; fi
++
++                  restic snapshots --latest 3
++                  echo "Offsite backup OK"
++              env:
++                - name: RESTIC_REPOSITORY
++                  value: "rclone:pcloud:polarys-k8s-restic"
++                - name: RESTIC_PASSWORD
++                  valueFrom:
++                    secretKeyRef:
++                      name: offsite-backup-creds
++                      key: RESTIC_PASSWORD
++                - name: RESTIC_CACHE_DIR
++                  value: /cache
++                - name: RCLONE_CONFIG
++                  value: /config/rclone.conf
++                - name: TMPDIR
++                  value: /tmp
++              resources:
++                requests:
++                  memory: "256Mi"
++                  cpu: "100m"
++                limits:
++                  memory: "1Gi"
++                  cpu: "1000m"
++              securityContext:
++                # root + DAC_OVERRIDE: must read files owned by every app UID
++                # (999 postgres dumps, 991 synapse, 1000 forgejo, 845 factorio).
++                runAsUser: 0
++                allowPrivilegeEscalation: false
++                readOnlyRootFilesystem: true
++                capabilities:
++                  drop: [ALL]
++                  add: [DAC_OVERRIDE]
++              volumeMounts:
++                - name: data
++                  mountPath: /data/k8s
++                  readOnly: true
++                - name: k3s-config
++                  mountPath: /etc/rancher/k3s
++                  readOnly: true
++                - name: staging
++                  mountPath: /staging
++                  readOnly: true
++                - name: tools
++                  mountPath: /tools
++                  readOnly: true
++                - name: rclone-config
++                  mountPath: /config
++                  readOnly: true
++                - name: excludes
++                  mountPath: /etc/backup
++                  readOnly: true
++                - name: cache
++                  mountPath: /cache
++                - name: tmp
++                  mountPath: /tmp
++          volumes:
++            - name: data
++              persistentVolumeClaim:
++                claimName: backup-src-data-pvc
++                readOnly: true
++            - name: k3s-config
++              persistentVolumeClaim:
++                claimName: backup-src-k3s-pvc
++                readOnly: true
++            - name: staging
++              emptyDir:
++                medium: Memory
++                sizeLimit: 64Mi
++            - name: tools
++              emptyDir:
++                sizeLimit: 256Mi
++            - name: cache
++              emptyDir:
++                sizeLimit: 2Gi
++            - name: tmp
++              emptyDir:
++                sizeLimit: 1Gi
++            - name: rclone-config
++              secret:
++                secretName: offsite-backup-creds
++                defaultMode: 0400
++                items:
++                  - key: rclone.conf
++                    path: rclone.conf
++            - name: excludes
++              configMap:
++                name: offsite-backup-excludes
++            - name: api-token
++              projected:
++                defaultMode: 0400
++                sources:
++                  - serviceAccountToken:
++                      path: token
++                      expirationSeconds: 600
++                  - configMap:
++                      name: kube-root-ca.crt
++                      items:
++                        - key: ca.crt
++                          path: ca.crt
++                  - downwardAPI:
++                      items:
++                        - path: namespace
++                          fieldRef:
++                            fieldPath: metadata.namespace
+diff --git a/global/offsite-backup/04-networkpolicy.yaml b/global/offsite-backup/04-networkpolicy.yaml
+deleted file mode 100644
+index 135a603..0000000
+--- a/global/offsite-backup/04-networkpolicy.yaml
++++ /dev/null
+@@ -1,9 +0,0 @@
+-apiVersion: networking.k8s.io/v1
+-kind: NetworkPolicy
+-metadata:
+-  name: deny-all-ingress
+-  namespace: backups
+-spec:
+-  podSelector: {}
+-  policyTypes:
+-    - Ingress
+diff --git a/global/offsite-backup/05-networkpolicy.yaml b/global/offsite-backup/05-networkpolicy.yaml
+new file mode 100644
+index 0000000..086905d
+--- /dev/null
++++ b/global/offsite-backup/05-networkpolicy.yaml
+@@ -0,0 +1,36 @@
++# The backup pod holds every Secret and reads every data dir: nothing may
++# connect to it, and it may only talk to DNS, the Kubernetes API (export-secrets)
++# and HTTPS (pCloud). pCloud has no stable IP range, so 443 stays open to any
++# destination; everything else (LAN services, other pods, SSH, SMTP...) is cut.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: offsite-backup-isolate
++  namespace: backups
++spec:
++  podSelector: {}
++  policyTypes:
++    - Ingress
++    - Egress
++  egress:
++    - to:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: kube-system
++          podSelector:
++            matchLabels:
++              k8s-app: kube-dns
++      ports:
++        - protocol: UDP
++          port: 53
++        - protocol: TCP
++          port: 53
++    # 443 = pCloud; 443/6443 = kube-apiserver (Service port / node port after DNAT)
++    - to:
++        - ipBlock:
++            cidr: 0.0.0.0/0
++      ports:
++        - protocol: TCP
++          port: 443
++        - protocol: TCP
++          port: 6443
+diff --git a/global/offsite-backup/README.md b/global/offsite-backup/README.md
+index b476758..d085a0e 100644
+--- a/global/offsite-backup/README.md
++++ b/global/offsite-backup/README.md
+@@ -1,68 +1,117 @@
+-# Offsite backup (pCloud)
++# Offsite backup (restic → pCloud)
+ 
+-Everything under `/data/k8s` (Forgejo data, Synapse data + media, both Postgres
+-data dirs, Traefik `acme.json`, the local `pg_dumpall` dumps, exported Secrets)
+-plus `/etc/rancher/k3s` is synced nightly to pCloud, **encrypted client-side**
+-with an rclone `crypt` remote — the pCloud side only ever sees ciphertext.
++Nightly, encrypted, versioned backup of everything needed to rebuild the node:
++
++| Source | Contents |
++|---|---|
++| `/data/k8s` | Forgejo data, Synapse data + media, Traefik `acme.json`, Factorio saves, the local `pg_dumpall` dumps |
++| `/etc/rancher/k3s` | k3s config (incl. the OIDC flags) and admin kubeconfig |
++| `secrets.yaml` | export of every Kubernetes Secret, taken at backup time (held in memory only, never written to the node's disk) |
++
++Excluded (see the `offsite-backup-excludes` ConfigMap): the live Postgres data
++directories (inconsistent while Postgres runs — the dumps are the restore path)
++and the runner's dind store / CI cache.
++
++restic encrypts and deduplicates client-side; rclone is only the transport to
++pCloud. Unlike a mirror (`rclone sync`), each run is a separate snapshot, so
++a deletion or corruption on the node does not destroy the offsite history.
++
++Retention: 7 daily, 4 weekly, 6 monthly snapshots.
+ 
+ ## Setup
+ 
+-1. Get a pCloud access token:
++1. Get a pCloud token and paste it into the `rclone.conf` block:
+ 
+    ```bash
+-   docker run --rm -it -v ~/.config/rclone:/config/rclone rclone/rclone authorize "pcloud"
++   docker run --rm -it rclone/rclone authorize "pcloud"
+    ```
+ 
+-   Log in in the browser, then paste the printed `token = {...}` JSON into
+-   `01-secrets.template.yaml`.
+-
+-2. Generate the two crypt passwords and fill them in:
++2. Generate the repository password:
+ 
+    ```bash
+-   openssl rand -base64 32   # twice: password and password2
++   openssl rand -base64 32
+    ```
+ 
+-3. Create the remote folder once (any name — it must match `remote =` in the
+-   crypt section), e.g. `polarys-k8s-backups` in your pCloud.
++   **Store a copy outside the cluster** (password manager). The Secret is part
++   of the backup it encrypts — if the node dies and that was the only copy, the
++   backup is unrecoverable.
+ 
+-4. Apply:
++3. Apply (the template is skipped on purpose):
+ 
+    ```bash
+    cp global/offsite-backup/01-secrets.template.yaml global/offsite-backup/01-secrets.yaml
+-   kubectl apply -f global/offsite-backup/
++   # edit 01-secrets.yaml, then:
++   kubectl apply -f global/offsite-backup/00-namespace.yaml
++   kubectl apply -f global/offsite-backup/01-secrets.yaml
++   kubectl apply -f global/offsite-backup/02-rbac.yaml \
++                 -f global/offsite-backup/03-storage.yaml \
++                 -f global/offsite-backup/04-cronjob.yaml \
++                 -f global/offsite-backup/05-networkpolicy.yaml
++   ```
++
++4. Run it once by hand and read the log. The first run uploads everything and
++   can take hours; later runs only send changes.
++
++   ```bash
++   kubectl create job -n backups --from=cronjob/offsite-backup first-run
++   kubectl logs -n backups -f job/first-run -c restic
+    ```
+ 
+-## Schedule
++   Check that the image tags in `04-cronjob.yaml` are pullable from your node
++   and that `alpine/k8s` is within one minor version of your k3s.
++
++If you already applied the previous rclone-sync version, remove it:
++
++```bash
++kubectl delete cronjob -n backups secrets-export offsite-sync
++kubectl delete networkpolicy -n backups deny-all-ingress
++kubectl delete secret -n backups pcloud-rclone-config
++rm -rf /data/k8s/backups/k8s        # on the node: old plaintext secret exports
++```
++
++## Schedule (UTC unless the cluster sets a CronJob time zone)
+ 
+ | Time | Job | What |
+ |---|---|---|
+ | 03:15 | `matrix/pg-backup` | local `pg_dumpall` → `/data/k8s/backups/matrix/postgresql` |
+ | 03:45 | `git/forgejo-pg-backup` | local `pg_dumpall` → `/data/k8s/backups/forgejo/postgresql` |
+-| 04:00 | `backups/secrets-export` | all Secrets → `/data/k8s/backups/k8s/` (14d local retention) |
+-| 04:30 | `backups/offsite-sync` | rclone sync → pCloud (encrypted), 30d offsite retention |
++| 04:30 | `backups/offsite-backup` | secrets export + restic snapshot → pCloud, then retention |
++
++## Restore
+ 
+-## Verify
++On any machine with `restic` and `rclone` installed and the same `rclone.conf`:
+ 
+ ```bash
+-kubectl logs -n backups job/$(kubectl get jobs -n backups --sort-by=.metadata.creationTimestamp | tail -1 | awk '{print $1}')
+-# list what is actually offsite:
+-docker run --rm -it -v $PWD/global/offsite-backup/01-secrets.yaml:/config/rclone.conf:ro rclone/rclone ls pcloud-crypt:k8s
++export RCLONE_CONFIG=./rclone.conf
++export RESTIC_REPOSITORY=rclone:pcloud:polarys-k8s-restic
++export RESTIC_PASSWORD='...'
++
++restic snapshots
++restic restore latest --target /restore                       # everything
++restic restore latest --target /restore --include /staging/secrets.yaml
++restic restore <snapshot-id> --target /restore --include /data/k8s/forgejo/data
+ ```
+ 
+-## Restore drill (do this quarterly on a scratch VM)
++Then: reinstall k3s with the restored `/etc/rancher/k3s/config.yaml`, put the
++data back under `/data/k8s`, `kubectl apply -f secrets.yaml`, apply the repo,
++and load the databases from the `pg_dumpall` dumps (see `matrix/README.md`).
+ 
+-```bash
+-rclone sync pcloud-crypt:k8s /restore/data/k8s
+-rclone sync pcloud-crypt:etc-rancher-k3s /restore/etc/rancher/k3s
+-# then restore the DBs from the pg_dumpall dumps, not the raw data dirs.
+-```
++Do a restore drill on a scratch VM every few months — an untested backup is a
++hope, not a backup.
+ 
+ ## Notes / limits
+ 
+-- The raw Postgres data dirs under `/data/k8s` are copied as-is; they are only
+-  consistent if Postgres is stopped. The `pg_dumpall` dumps are the reliable
+-  DB restore path — keep both.
+-- k3s' etcd state (`/var/lib/rancher/k3s/server/db`) is not covered from
+-  inside a pod; for that, run `k3s etcd-snapshot` on the host (cron on the
+-  node) into `/data/k8s/backups/k3s/` and it will be picked up automatically.
+-- RPO = 24h, RTO = however long a restore takes. Test it before you need it.
++- RPO = 24h.
++- The k3s datastore itself is not backed up; the cluster is rebuilt from this
++  repo + the Secret export + the data. If you want it anyway: a default
++  single-node k3s uses SQLite (`/var/lib/rancher/k3s/server/db/state.db`), and
++  `k3s etcd-snapshot` only works when k3s runs with embedded etcd
++  (`--cluster-init`). Check which one you have before relying on either.
++- Nothing alerts when the job fails. Until there is monitoring, check
++  `kubectl get jobs -n backups` now and then, or add a ping to a
++  healthchecks-style URL at the end of the script.
++- The backup pod can read every Secret and all data: keep the `backups`
++  namespace free of anything else.
++- The node holds the pCloud token, so an attacker with root on the node could
++  still delete the repository. pCloud's trash/Rewind is the safety net for
++  that; a second, append-only destination would be the proper fix.
+diff --git a/k8s/02-networkpolicy.yaml b/k8s/02-networkpolicy.yaml
+index ac55e9c..02e4a2a 100644
+--- a/k8s/02-networkpolicy.yaml
++++ b/k8s/02-networkpolicy.yaml
+@@ -1,3 +1,7 @@
++# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
++# selecting it allows the traffic. So the namespace-wide policy below must
++# allow nothing; every opening is a separate per-app policy.
++# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+ metadata:
+@@ -7,9 +11,26 @@ spec:
+   podSelector: {}
+   policyTypes:
+     - Ingress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: headlamp-from-traefik
++  namespace: headlamp
++spec:
++  podSelector:
++    matchLabels:
++      app: headlamp
++  policyTypes:
++    - Ingress
+   ingress:
+     - from:
+-        - podSelector: {}
+         - namespaceSelector:
+             matchLabels:
+               kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 4466
+diff --git a/matrix/01-secrets.template.yaml b/matrix/01-secrets.template.yaml
+index d92dfab..8a9ac3f 100644
+--- a/matrix/01-secrets.template.yaml
++++ b/matrix/01-secrets.template.yaml
+@@ -30,7 +30,7 @@ stringData:
+   #     python -m synapse.app.homeserver -c /dev/null --generate-keys ...
+   # or simply: synapse --generate-keys (writes <server_name>.signing.key).
+   # Losing this key breaks federation identity — back it up (it is shipped
+-  # offsite by global/offsite-backup via the secrets-export job).
++  # offsite by global/offsite-backup via the offsite-backup job).
+   MX_SIGNING_KEY: "CHANGE_ME"
+   # Synapse database credentials
+   MX_DB_USERNAME: "CHANGE_ME"
+@@ -70,7 +70,7 @@ stringData:
+ # The secrets.yaml block is the raw YAML output of: mas-cli config generate
+ # Paste only the `secrets:` block from that output here as a single
+ # multi-line string value. Losing these keys breaks SSO/tokens — back them
+-# up (shipped offsite by global/offsite-backup via the secrets-export job).
++# up (shipped offsite by global/offsite-backup via the offsite-backup job).
+ apiVersion: v1
+ kind: Secret
+ metadata:
+diff --git a/matrix/02-networkpolicy.yaml b/matrix/02-networkpolicy.yaml
+index 72e2d4f..fc1aadc 100644
+--- a/matrix/02-networkpolicy.yaml
++++ b/matrix/02-networkpolicy.yaml
+@@ -1,6 +1,11 @@
+-# Default-deny ingress for the whole namespace. Legitimate ingress arrives
+-# either from Traefik (proxy ns) or from other pods in this namespace
+-# (Synapse <-> MAS <-> Postgres <-> LiveKit).
++# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
++# selecting it allows the traffic. So the namespace-wide policy below must
++# allow nothing; every opening is a separate per-app policy.
++# Kubelet probes are not affected (traffic from the pod's own node is allowed).
++#
++# Already covered by its own policy (unchanged):
++#   postgres -> postgresql/05-networkpolicy.yaml (5432 from synapse, mas, pg-backup)
++#
+ # Egress is intentionally left open: Synapse federation and MAS SMTP need
+ # arbitrary internet destinations.
+ apiVersion: networking.k8s.io/v1
+@@ -12,9 +17,123 @@ spec:
+   podSelector: {}
+   policyTypes:
+     - Ingress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: synapse-allow-ingress
++  namespace: matrix
++spec:
++  podSelector:
++    matchLabels:
++      app: synapse
++  policyTypes:
++    - Ingress
++  ingress:
++    - from:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 8008
++    # MAS -> Synapse (http://synapse:8008, see mas/00-config.yaml)
++    - from:
++        - podSelector:
++            matchLabels:
++              app: mas
++      ports:
++        - protocol: TCP
++          port: 8008
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: mas-allow-ingress
++  namespace: matrix
++spec:
++  podSelector:
++    matchLabels:
++      app: mas
++  policyTypes:
++    - Ingress
++  ingress:
++    - from:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 8080
++    # Synapse -> MAS (token introspection / account management).
++    # 8081 (health) is only hit by kubelet probes and needs no rule.
++    - from:
++        - podSelector:
++            matchLabels:
++              app: synapse
++      ports:
++        - protocol: TCP
++          port: 8080
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: livekit-allow-ingress
++  namespace: matrix
++spec:
++  podSelector:
++    matchLabels:
++      app: livekit
++  policyTypes:
++    - Ingress
++  ingress:
++    - from:
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 7880
++    # WebRTC media does NOT go through Traefik: clients hit the lk-media
++    # LoadBalancer directly, so the source is an arbitrary client IP (or the
++    # node IP when the Service uses externalTrafficPolicy: Cluster).
++    - from:
++        - ipBlock:
++            cidr: 0.0.0.0/0
++      ports:
++        - protocol: TCP
++          port: 7881
++        - protocol: UDP
++          port: 7882
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: livekit-jwt-from-traefik
++  namespace: matrix
++spec:
++  podSelector:
++    matchLabels:
++      app: livekit-jwt
++  policyTypes:
++    - Ingress
+   ingress:
+     - from:
+-        - podSelector: {}
+         - namespaceSelector:
+             matchLabels:
+               kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 8080
+diff --git a/matrix/README.md b/matrix/README.md
+index 7b82eb0..1fd3220 100644
+--- a/matrix/README.md
++++ b/matrix/README.md
+@@ -39,7 +39,7 @@ cat polarys.im.signing.key   # paste the whole file as MX_SIGNING_KEY
+ ```
+ 
+ Losing the signing key breaks federation identity — it is backed up offsite
+-by the `secrets-export` job (see `global/offsite-backup/README.md`).
++by the `offsite-backup` job (see `global/offsite-backup/README.md`).
+ 
+ For the MAS signing keys and encryption secret, run:
+ 
+diff --git a/proxy/02-networkpolicy.yaml b/proxy/02-networkpolicy.yaml
+index 6888c52..d7718f5 100644
+--- a/proxy/02-networkpolicy.yaml
++++ b/proxy/02-networkpolicy.yaml
+@@ -1,6 +1,7 @@
+-# Default-deny ingress in the proxy namespace, then re-open only what the
+-# LoadBalancer service exposes externally (Traefik entrypoints) plus
+-# same-namespace traffic (Traefik -> oauth2-proxy forward-auth, dashboard).
++# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
++# selecting it allows the traffic. So the namespace-wide policy below must
++# allow nothing; every opening is a separate per-app policy.
++# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+ metadata:
+@@ -10,9 +11,25 @@ spec:
+   podSelector: {}
+   policyTypes:
+     - Ingress
++---
++# Traefik is the only pod that takes traffic from outside the namespace.
++# 0.0.0.0/0 covers internet/LAN clients (externalTrafficPolicy: Local keeps
++# their real IP) and in-cluster pods calling the public hostnames through the
++# MetalLB VIP (Forgejo/Headlamp -> auth.polarys.im, runner -> git.polarys.im).
++# The dashboard/API port 8080 is NOT opened: it is served through
++# api@internal on websecure, behind oauth2-proxy.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: traefik-allow-entrypoints
++  namespace: proxy
++spec:
++  podSelector:
++    matchLabels:
++      app: traefik
++  policyTypes:
++    - Ingress
+   ingress:
+-    - from:
+-        - podSelector: {}
+     - from:
+         - ipBlock:
+             cidr: 0.0.0.0/0
+@@ -25,3 +42,39 @@ spec:
+           port: 22
+         - protocol: UDP
+           port: 34197
++---
++# forward-auth + /oauth2/ callback route, both from Traefik only.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: oauth2-proxy-from-traefik
++  namespace: proxy
++spec:
++  podSelector:
++    matchLabels:
++      app: oauth2-proxy
++  policyTypes:
++    - Ingress
++  ingress:
++    - from:
++        - podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 4180
++---
++# whoami has no IngressRoute any more: nothing in, nothing out. Add an
++# ingress rule from Traefik here if you re-expose it for debugging.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: whoami-isolate
++  namespace: proxy
++spec:
++  podSelector:
++    matchLabels:
++      app: whoami
++  policyTypes:
++    - Ingress
++    - Egress
+diff --git a/wk/01-networkpolicy.yaml b/wk/01-networkpolicy.yaml
+index 4693412..e4bf692 100644
+--- a/wk/01-networkpolicy.yaml
++++ b/wk/01-networkpolicy.yaml
+@@ -1,3 +1,7 @@
++# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
++# selecting it allows the traffic. So the namespace-wide policy below must
++# allow nothing; every opening is a separate per-app policy.
++# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+ metadata:
+@@ -7,9 +11,39 @@ spec:
+   podSelector: {}
+   policyTypes:
+     - Ingress
++---
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: nginx-from-traefik
++  namespace: wk
++spec:
++  podSelector:
++    matchLabels:
++      app: nginx
++  policyTypes:
++    - Ingress
+   ingress:
+     - from:
+-        - podSelector: {}
+         - namespaceSelector:
+             matchLabels:
+               kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 80
++---
++# Static file server: it never needs to open a connection itself.
++apiVersion: networking.k8s.io/v1
++kind: NetworkPolicy
++metadata:
++  name: nginx-deny-egress
++  namespace: wk
++spec:
++  podSelector:
++    matchLabels:
++      app: nginx
++  policyTypes:
++    - Egress
+-- 
+2.43.0
+
+
+From aaf456843fdf934805d10e09b332c08f1b9cb0b5 Mon Sep 17 00:00:00 2001
+From: 5t4rm9m0 <git@julien-ivs.com>
+Date: Wed, 25 Nov 2026 15:28:27 +0100
+Subject: [PATCH 2/2] fix: let the runner reach Forgejo via the VIP, give
+ LiveKit its own LB IP
+
+- runner egress: allow 443 to the MetalLB VIP / Traefik pod (git.polarys.im
+  resolves to 192.168.1.200, which the private-range excludes blocked)
+- lk-media moves to 192.168.1.201: MetalLB refuses to share an IP between
+  Services with externalTrafficPolicy: Local and different selectors.
+  Traefik keeps .200 alone and keeps real client IPs.
+
+---
+ git/forgejo-runner/03-networkpolicy.yaml | 15 +++++++++++++++
+ matrix/rtc/02-services.yaml              | 12 ++++++++----
+ proxy/traefik/04-services.yaml           |  3 ++-
+ 3 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/git/forgejo-runner/03-networkpolicy.yaml b/git/forgejo-runner/03-networkpolicy.yaml
+index c7fcd57..7bcee77 100644
+--- a/git/forgejo-runner/03-networkpolicy.yaml
++++ b/git/forgejo-runner/03-networkpolicy.yaml
+@@ -39,3 +39,18 @@ spec:
+               - 192.168.0.0/16
+               - 169.254.0.0/16
+               - 100.64.0.0/10
++    # git.polarys.im resolves to the MetalLB VIP, which kube-proxy rewrites to
++    # the Traefik pod. Both forms are listed because the policy may be
++    # evaluated before or after that rewrite; the ranges above exclude both.
++    - to:
++        - ipBlock:
++            cidr: 192.168.1.200/32
++        - namespaceSelector:
++            matchLabels:
++              kubernetes.io/metadata.name: proxy
++          podSelector:
++            matchLabels:
++              app: traefik
++      ports:
++        - protocol: TCP
++          port: 443
+diff --git a/matrix/rtc/02-services.yaml b/matrix/rtc/02-services.yaml
+index 247e857..1d3d8c6 100644
+--- a/matrix/rtc/02-services.yaml
++++ b/matrix/rtc/02-services.yaml
+@@ -31,12 +31,16 @@ metadata:
+   name: lk-media
+   namespace: matrix
+   annotations:
+-    metallb.io/loadBalancerIPs: 192.168.1.200
+-    metallb.io/allow-shared-ip: homelab-vip
++    # Own IP, not shared with Traefik (.200): MetalLB only lets two Services
++    # share an IP under externalTrafficPolicy: Local when they select the same
++    # pods. Rule of thumb: anything that bypasses Traefik takes the next free
++    # IP of the pool (.201-.210) + one port-forward on the router.
++    # Router: forward 7881/tcp and 7882/udp to this IP.
++    # If LIVEKIT_NODE_IP (matrix secret) is a LAN address, it must be this one.
++    metallb.io/loadBalancerIPs: 192.168.1.201
+ spec:
+   type: LoadBalancer
+-  # Single node: the livekit pod is pinned to mako, so Local is safe and
+-  # preserves client IPs for TURN/ICE.
++  # Single node: the livekit pod is pinned to mako, so Local is safe.
+   externalTrafficPolicy: Local
+   selector:
+     app: livekit
+diff --git a/proxy/traefik/04-services.yaml b/proxy/traefik/04-services.yaml
+index 21e3faf..6ab5809 100644
+--- a/proxy/traefik/04-services.yaml
++++ b/proxy/traefik/04-services.yaml
+@@ -4,8 +4,9 @@ metadata:
+   name: traefik
+   namespace: proxy
+   annotations:
++    # Sole owner of this IP. New TCP/UDP services routed through Traefik only
++    # need an entrypoint + a port below + an IngressRouteTCP/UDP.
+     metallb.io/loadBalancerIPs: 192.168.1.200
+-    metallb.io/allow-shared-ip: homelab-vip
+ spec:
+   type: LoadBalancer
+   # Single node: Traefik is pinned to mako (the node that advertises the
+-- 
+2.43.0
+
