@@ -111,7 +111,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: livekit-jwt
-          image: ghcr.io/element-hq/lk-jwt-service:0.9.0
+          image: ghcr.io/element-hq/lk-jwt-service:0.10.0
           env:
             - name: LIVEKIT_URL
               value: "wss://rtc.polarys.im/livekit/sfu"

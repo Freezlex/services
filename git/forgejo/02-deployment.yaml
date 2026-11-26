@@ -109,7 +109,7 @@ spec:
 
       containers:
         - name: forgejo
-          image: codeberg.org/forgejo/forgejo:17.0.1
+          image: codeberg.org/forgejo/forgejo:17.0.2
           ports:
             - name: http
               containerPort: 3000

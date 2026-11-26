@@ -47,7 +47,7 @@ spec:
 
       containers:
         - name: mas
-          image: ghcr.io/element-hq/matrix-authentication-service:1.28
+          image: ghcr.io/element-hq/matrix-authentication-service:1.30.0
           args:
             - "server"
             - "--config"
