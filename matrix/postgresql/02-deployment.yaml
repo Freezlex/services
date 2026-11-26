@@ -51,7 +51,7 @@ spec:
             runAsNonRoot: false
       containers:
         - name: postgres
-          image: postgres:18.6
+          image: postgres:19.0
           ports:
             - name: postgres
               containerPort: 5432
@@ -68,15 +68,13 @@ spec:
                   key: DB_ROOT_PASSWORD
             - name: POSTGRES_INITDB_ARGS
               value: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
-            - name: PGDATA
-              value: /var/lib/postgresql/data/pgdata
           lifecycle:
             preStop:
               exec:
                 command:
                   - /bin/sh
                   - -c
-                  - pg_ctl -D /var/lib/postgresql/data/pgdata -w -t 60 -m fast stop
+                  - pg_ctl -D "$PGDATA" -w -t 60 -m fast stop
           resources:
             requests:
               memory: "256Mi"
@@ -113,11 +111,12 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
           volumeMounts:
-            - name: postgres-data
-              mountPath: /var/lib/postgresql
             - name: postgres-rendered-config
               mountPath: /docker-entrypoint-initdb.d/init.sql
               subPath: init.sql
+            - name: postgres-data
+              mountPath: /var/lib/postgresql
+              subPath: pgdata
       volumes:
         - name: postgres-raw-config
           configMap:
