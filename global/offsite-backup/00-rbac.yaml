@@ -1,0 +1,32 @@
+# The offsite-backup CronJob exports all Secrets (they live only in the k3s
+# datastore, and the repo alone cannot rebuild the cluster without them).
+# This is the one workload allowed to read every Secret. The token is mounted
+# ONLY into the short-lived `export-secrets` init container (see 04-cronjob.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backup-secrets-reader
+  namespace: backups
+automountServiceAccountToken: false
+---
+kind: ClusterRole
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: secrets-reader
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list]
+---
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: backup-secrets-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: secrets-reader
+subjects:
+  - kind: ServiceAccount
+    name: backup-secrets-reader
+    namespace: backups

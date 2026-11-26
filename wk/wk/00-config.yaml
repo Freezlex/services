@@ -8,7 +8,12 @@ data:
     server {
       listen 80;
       server_name localhost;
+      server_tokens off;
       root /usr/share/nginx/html;
+
+      location = /.well-known/security.txt {
+        default_type text/plain;
+      }
 
       location / {
         add_header 'Access-Control-Allow-Origin' '*' always;
@@ -29,6 +34,7 @@ data:
       "org.matrix.msc4143.rtc_foci": [
         {
           "type": "livekit",
+          "url": "wss://rtc.polarys.im/livekit/sfu",
           "livekit_service_url": "https://rtc.polarys.im/livekit/jwt"
         }
       ]

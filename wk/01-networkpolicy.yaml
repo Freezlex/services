@@ -1,0 +1,49 @@
+# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
+# selecting it allows the traffic. So the namespace-wide policy below must
+# allow nothing; every opening is a separate per-app policy.
+# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: wk
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nginx-from-traefik
+  namespace: wk
+spec:
+  podSelector:
+    matchLabels:
+      app: nginx
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: proxy
+          podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 80
+---
+# Static file server: it never needs to open a connection itself.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nginx-deny-egress
+  namespace: wk
+spec:
+  podSelector:
+    matchLabels:
+      app: nginx
+  policyTypes:
+    - Egress

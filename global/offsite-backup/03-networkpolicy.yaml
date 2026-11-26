@@ -1,0 +1,36 @@
+# The backup pod holds every Secret and reads every data dir: nothing may
+# connect to it, and it may only talk to DNS, the Kubernetes API (export-secrets)
+# and HTTPS (pCloud). pCloud has no stable IP range, so 443 stays open to any
+# destination; everything else (LAN services, other pods, SSH, SMTP...) is cut.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: offsite-backup-isolate
+  namespace: backups
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # 443 = pCloud; 443/6443 = kube-apiserver (Service port / node port after DNAT)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443

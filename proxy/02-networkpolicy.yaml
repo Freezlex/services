@@ -1,0 +1,80 @@
+# NetworkPolicies are a UNION of allows: a pod is reachable if ANY policy
+# selecting it allows the traffic. So the namespace-wide policy below must
+# allow nothing; every opening is a separate per-app policy.
+# Kubelet probes are not affected (traffic from the pod's own node is allowed).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: proxy
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Traefik is the only pod that takes traffic from outside the namespace.
+# 0.0.0.0/0 covers internet/LAN clients (externalTrafficPolicy: Local keeps
+# their real IP) and in-cluster pods calling the public hostnames through the
+# MetalLB VIP (Forgejo/Headlamp -> auth.polarys.im, runner -> git.polarys.im).
+# The dashboard/API port 8080 is NOT opened: it is served through
+# api@internal on websecure, behind oauth2-proxy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: traefik-allow-entrypoints
+  namespace: proxy
+spec:
+  podSelector:
+    matchLabels:
+      app: traefik
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 22
+        - protocol: UDP
+          port: 34197
+---
+# forward-auth + /oauth2/ callback route, both from Traefik only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: oauth2-proxy-from-traefik
+  namespace: proxy
+spec:
+  podSelector:
+    matchLabels:
+      app: oauth2-proxy
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: traefik
+      ports:
+        - protocol: TCP
+          port: 4180
+---
+# whoami has no IngressRoute any more: nothing in, nothing out. Add an
+# ingress rule from Traefik here if you re-expose it for debugging.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: whoami-isolate
+  namespace: proxy
+spec:
+  podSelector:
+    matchLabels:
+      app: whoami
+  policyTypes:
+    - Ingress
+    - Egress
