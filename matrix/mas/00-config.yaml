@@ -44,11 +44,7 @@ data:
       database: ${MAS_DB_NAME}
       max_connections: 10
     account:
-      # Closed: the node sits in a DMZ and Forgejo auto-provisions accounts for
-      # any MAS account, so open registration + the CI runner = root on the node.
-      # Existing accounts keep working; re-enable temporarily (or set a
-      # registration token) only to invite someone.
-      password_registration_enabled: false
+      password_registration_enabled: true
       registration_token_required: false
       password_registration_email_required: true
       login_with_email_allowed: true
@@ -58,7 +54,7 @@ data:
         - version: 1
           algorithm: argon2id
     email:
-      from: '"Polarys Accounts" <auth@polarys.im>'
+      from: '"Polarys - Authentification" <auth@polarys.im>'
       reply_to: '"No reply" <no-reply@polarys.im>'
       transport: smtp
       mode: starttls

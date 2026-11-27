@@ -14,7 +14,7 @@ spec:
     metadata:
       annotations:
         # Regenerate after editing 01-config.yaml: sha256sum git/forgejo-runner/01-config.yaml
-        checksum/config: "999eab926ec1ad70"
+        checksum/config: "f435fae777e04ed4"
       labels:
         app: forgejo-runner
     spec:
@@ -48,11 +48,6 @@ spec:
           envFrom:
             - secretRef:
                 name: forgejo-runner-creds
-          env:
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
           volumeMounts:
             - name: runner-data
               mountPath: /data
@@ -63,27 +58,24 @@ spec:
         - name: dind
           image: docker:28-dind
           restartPolicy: Always
-          env:
-            - name: DOCKER_TLS_CERTDIR
-              value: ""
           args:
             - dockerd
-            # 0.0.0.0 so job containers (created inside dind, own netns) can
-            # reach the daemon via the pod IP; pod-local only — the runner
-            # pod's NetworkPolicy blocks anything leaving the cluster
+            # Unix socket ONLY, shared with the runner container through the
+            # docker-sock emptyDir. Never expose the daemon on TCP: job
+            # containers share the pod network namespace, so a TCP listener
+            # would give every workflow unauthenticated docker API access
+            # (= node root via `docker run --privileged`). The pod's
+            # NetworkPolicy blocks anything leaving the cluster anyway.
             - -H
-            - tcp://0.0.0.0:2375
-            - -H
-            - unix:///var/run/docker.sock
-            - --tls=false
+            - unix:///var/run/docker/docker.sock
           startupProbe:
             exec:
-              command: ["docker", "-H", "tcp://127.0.0.1:2375", "info"]
+              command: ["docker", "-H", "unix:///var/run/docker/docker.sock", "info"]
             periodSeconds: 2
             failureThreshold: 60
           livenessProbe:
             exec:
-              command: ["docker", "-H", "tcp://127.0.0.1:2375", "info"]
+              command: ["docker", "-H", "unix:///var/run/docker/docker.sock", "info"]
             periodSeconds: 30
             timeoutSeconds: 10
             failureThreshold: 3
@@ -95,11 +87,15 @@ spec:
               memory: "4Gi"
               cpu: "2000m"
           securityContext:
+            # dind needs privileged (or rootless dockerd/sysbox). Acceptable
+            # only because the socket is never exposed to job containers.
             privileged: true
           volumeMounts:
             - name: runner-data
               mountPath: /var/lib/docker
               subPath: dind
+            - name: docker-sock
+              mountPath: /var/run/docker
 
       containers:
         - name: runner
@@ -112,7 +108,7 @@ spec:
           workingDir: /data
           env:
             - name: DOCKER_HOST
-              value: tcp://127.0.0.1:2375
+              value: unix:///var/run/docker/docker.sock
           resources:
             requests:
               memory: "128Mi"
@@ -127,11 +123,15 @@ spec:
           volumeMounts:
             - name: runner-data
               mountPath: /data
+            - name: docker-sock
+              mountPath: /var/run/docker
 
       volumes:
         - name: runner-data
           persistentVolumeClaim:
             claimName: forgejo-runner-pvc
+        - name: docker-sock
+          emptyDir: {}
         - name: runner-raw-config
           configMap:
             name: forgejo-runner-config

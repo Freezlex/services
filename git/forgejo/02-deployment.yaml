@@ -15,7 +15,7 @@ spec:
     metadata:
       annotations:
         # Regenerate after editing 01-config.yaml: sha256sum git/forgejo/01-config.yaml
-        checksum/config: "b5dcbcc4239c297d"
+        checksum/config: "c69bdd4bd7874eab"
       labels:
         app: forgejo
     spec:

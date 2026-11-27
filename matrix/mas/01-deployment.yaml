@@ -12,7 +12,7 @@ spec:
     metadata:
       annotations:
         # Regenerate after editing 00-config.yaml: sha256sum matrix/mas/00-config.yaml
-        checksum/config: "ed3dfc6d64e5411e"
+        checksum/config: "cd48608636c59134"
       labels:
         app: mas
     spec:

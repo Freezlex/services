@@ -91,7 +91,7 @@ data:
     DEFAULT_APPLICATIONS          = git-credential-oauth, git-credential-manager
 
     [oauth2_client]
-    ENABLE_AUTO_REGISTRATION  = true
+    ENABLE_AUTO_REGISTRATION  = false
     USERNAME                  = userid
     UPDATE_AVATAR             = true
     ACCOUNT_LINKING           = login

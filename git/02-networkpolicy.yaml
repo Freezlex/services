@@ -6,13 +6,14 @@
 # Already covered by their own policies (unchanged):
 #   forgejo-pg      -> postgresql/05-networkpolicy.yaml (5432 from forgejo + backup)
 #   forgejo-runner  -> forgejo-runner/03-networkpolicy.yaml (no ingress at all:
-#                      the dind daemon on :2375 is unauthenticated and must
-#                      stay unreachable from every other pod)
+#                      the dind daemon listens on a unix socket shared only
+#                      with the runner container, so no pod can reach it)
 #
 # NOTE: this namespace is deliberately NOT under a PSA enforce label — the
-# forgejo-runner needs a privileged dind sidecar. That makes the runner
-# root-equivalent for anyone who can create a repo + workflow, which is why
-# MAS registration is closed (matrix/mas/00-config.yaml).
+# forgejo-runner needs a privileged dind sidecar. That makes a workflow
+# root-equivalent IF it can reach the daemon, which is why Forgejo accounts
+# are admin-gated (ENABLE_AUTO_REGISTRATION=false in forgejo/01-config.yaml)
+# even though MAS registration is open (matrix/mas/00-config.yaml).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

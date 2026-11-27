@@ -18,6 +18,14 @@ for ns in matrix git proxy wk games headlamp backups; do
 done
 ```
 
+## Router port-forwards (82.64.100.148)
+
+- 80/tcp, 443/tcp, 22/tcp → 192.168.1.200 (Traefik)
+- **7881/tcp, 7882/udp → 192.168.1.201 (lk-media, LiveKit WebRTC)** — NOT .200:
+  LiveKit media bypasses Traefik and has had its own MetalLB IP since
+  2026-11-25. Missing forwards = ICE fails (signal/WebSocket still works,
+  so calls look like they "can't reach" the SFU).
+
 ## Backups
 
 - Local: nightly `pg_dumpall` per Postgres into `/data/k8s/backups/...` (14d retention).
