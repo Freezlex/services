@@ -91,9 +91,22 @@ calls:
   through, so `wss://` at the edge becomes plain HTTP in-cluster.
 - `livekit_service_url` — the public lk-jwt-service URL. Deprecated since Synapse
   v1.161.0, kept only so older clients that don't understand `url` can still fetch
-  a JWT directly. Going `url`-only requires registering lk-jwt-service as an
-  application service (`io.element.msc4512.proxy_prefix: "rtc/livekit"`) with
-  `experimental_features.msc4512_enabled` + `msc4502_enabled` on Synapse.
+  a JWT directly via the Traefik route `rtc.polarys.im/livekit/jwt`.
+
+### lk-jwt-service application service (required since lk-jwt-service 0.11)
+
+lk-jwt-service >= 0.11 no longer supports `LIVEKIT_FULL_ACCESS_HOMESERVERS` and
+must run as a Synapse application service. Setup (already wired in this repo):
+
+- `rtc-as-registration` Secret (in `01-secrets.template.yaml`): the MSC4512
+  registration (`proxy_prefix: rtc/livekit`, `proxy_url: http://lk-jwt:8080`).
+  Its `as_token`/`hs_token` must equal `LK_JWT_AS_TOKEN`/`LK_JWT_HS_TOKEN` in
+  `rtc-creds` (`openssl rand -hex 32` each).
+- Synapse mounts it via `app_service_config_files` and enables
+  `msc4502_enabled` + `msc4512_enabled`.
+- lk-jwt-service gets `LIVEKIT_HS_SERVER_NAME`, `LIVEKIT_AS_TOKEN`,
+  `LIVEKIT_HS_TOKEN` (no more `LIVEKIT_FULL_ACCESS_HOMESERVERS`).
+- `matrix/02-networkpolicy.yaml` allows Synapse -> `lk-jwt:8080`.
 
 Check it is live with:
 

@@ -32,6 +32,10 @@ data:
     signing_key_path: "/keys/polarys.im.signing.key"
     trusted_key_servers:
       - server_name: "matrix.org"
+    # lk-jwt-service as an application service (MSC4512 proxies rtc/livekit
+    # to it). Required by lk-jwt-service >= 0.11.
+    app_service_config_files:
+      - /app-services/lk-jwt-registration.yaml
     password_config:
       enabled: false
     matrix_authentication_service:
@@ -46,6 +50,8 @@ data:
       msc4143_enabled: true
       msc4222_enabled: true
       msc4354_enabled: true
+      msc4502_enabled: true
+      msc4512_enabled: true
     max_event_delay_duration: 24h
     rc_message:
       per_second: 0.5

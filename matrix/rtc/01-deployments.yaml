@@ -158,8 +158,21 @@ spec:
                 secretKeyRef:
                   name: rtc-creds
                   key: LIVEKIT_SECRET
-            - name: LIVEKIT_FULL_ACCESS_HOMESERVERS
+            # lk-jwt-service >= 0.11 requires application-service mode:
+            # LIVEKIT_FULL_ACCESS_HOMESERVERS is ignored. The tokens must
+            # match as_token/hs_token in the rtc-as-registration Secret.
+            - name: LIVEKIT_HS_SERVER_NAME
               value: "polarys.im"
+            - name: LIVEKIT_AS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rtc-creds
+                  key: LK_JWT_AS_TOKEN
+            - name: LIVEKIT_HS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rtc-creds
+                  key: LK_JWT_HS_TOKEN
           ports:
             - name: http
               containerPort: 8080

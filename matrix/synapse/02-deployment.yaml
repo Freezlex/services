@@ -14,7 +14,7 @@ spec:
     metadata:
       annotations:
         # Regenerate after editing 01-config.yaml: sha256sum matrix/synapse/01-config.yaml
-        checksum/config: "205752ec062a1930"
+        checksum/config: "85d7001f145ccc36"
       labels:
         app: synapse
     spec:
@@ -130,6 +130,10 @@ spec:
             - name: synapse-config
               mountPath: /config/polarys.im.log.config
               subPath: log.config
+            - name: lk-jwt-registration
+              mountPath: /app-services/lk-jwt-registration.yaml
+              subPath: lk-jwt-registration.yaml
+              readOnly: true
 
       volumes:
         - name: synapse-data
@@ -144,3 +148,9 @@ spec:
         - name: synapse-config
           configMap:
             name: synapse-cfm
+        - name: lk-jwt-registration
+          secret:
+            secretName: rtc-as-registration
+            items:
+              - key: lk-jwt-registration.yaml
+                path: lk-jwt-registration.yaml
