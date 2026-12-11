@@ -12,7 +12,7 @@ spec:
     metadata:
       annotations:
         # Regenerate after editing 00-config.yaml: sha256sum matrix/mas/00-config.yaml
-        checksum/config: "cd48608636c59134"
+        checksum/config: "f5870985cffb0962"
       labels:
         app: mas
     spec:
@@ -21,6 +21,9 @@ spec:
         kubernetes.io/hostname: mako
       priorityClassName: homelab-critical
       securityContext:
+        # fsGroup makes the rendered-config emptyDir writable by the
+        # non-root init container and app container.
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -30,8 +33,26 @@ spec:
             - sh
             - -c
             - |
-              apk add --no-cache gettext
-              envsubst < /tmp/template/config.yaml > /tmp/rendered/config.yaml
+              # Pure busybox sh ${VAR} substitution: envsubst would need gettext
+              # (root to install), and restricted PSA forbids root here.
+              render() {
+                while IFS= read -r line || [ -n "$line" ]; do
+                  while :; do
+                    case $line in
+                      *'${'*'}'*)
+                        pre=${line%%'${'*}
+                        var=${line#*'${'}; var=${var%%'}'*}
+                        rest=${line#*'}'}
+                        eval "val=\${$var:-}"
+                        line="$pre$val$rest"
+                        ;;
+                      *) break ;;
+                    esac
+                  done
+                  printf '%s\n' "$line"
+                done
+              }
+              render < /tmp/template/config.yaml > /tmp/rendered/config.yaml
               echo "MAS config rendered successfully."
           envFrom:
             - secretRef:
@@ -43,7 +64,12 @@ spec:
             - name: mas-rendered-config
               mountPath: /tmp/rendered
           securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
 
       containers:
         - name: mas
@@ -87,8 +113,12 @@ spec:
             periodSeconds: 10
             failureThreshold: 3
           securityContext:
-            allowPrivilegeEscalation: false
             runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           volumeMounts:
             - name: mas-rendered-config
               mountPath: /etc/mas/config.yaml

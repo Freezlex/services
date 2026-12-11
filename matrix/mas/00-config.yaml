@@ -57,9 +57,11 @@ data:
       from: '"Polarys - Authentification" <auth@polarys.im>'
       reply_to: '"No reply" <no-reply@polarys.im>'
       transport: smtp
-      mode: starttls
+      # eusend.dev only accepts implicit TLS (SMTPS) on 465; STARTTLS/587
+      # is not supported there.
+      mode: tls
       hostname: "${MAS_EMAIL_HOST}"
-      port: 587
+      port: 465
       username: "${MAS_EMAIL_LOGIN}"
       password: "${MAS_EMAIL_TOKEN}"
     rate_limiting:

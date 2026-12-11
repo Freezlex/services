@@ -31,19 +31,39 @@ spec:
       initContainers:
         - name: render-config
           image: alpine:3.24
+          # Runs as the app user; the pod fsGroup owns the volume, so no root
+          # and no chown needed. envsubst would need gettext (root to install),
+          # so ${VAR} is substituted with pure busybox sh instead.
           securityContext:
-            runAsUser: 0
+            runAsNonRoot: true
+            runAsUser: 991
+            runAsGroup: 991
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           command:
             - sh
             - -c
             - |
-              apk add --no-cache gettext
-              envsubst < /tmp/homeserver.yaml > /data/homeserver.yaml
-              mkdir -p /data/media_store
-              mkdir -p /data/uploads
-              mkdir -p /data/cache
-              chown -R 991:991 /data
-              chown 991:991 /data/homeserver.yaml
+              render() {
+                while IFS= read -r line || [ -n "$line" ]; do
+                  while :; do
+                    case $line in
+                      *'${'*'}'*)
+                        pre=${line%%'${'*}
+                        var=${line#*'${'}; var=${var%%'}'*}
+                        rest=${line#*'}'}
+                        eval "val=\${$var:-}"
+                        line="$pre$val$rest"
+                        ;;
+                      *) break ;;
+                    esac
+                  done
+                  printf '%s\n' "$line"
+                done
+              }
+              render < /tmp/homeserver.yaml > /data/homeserver.yaml
+              mkdir -p /data/media_store /data/uploads /data/cache
               echo "homeserver.yaml rendered."
           envFrom:
             - secretRef:
@@ -59,9 +79,12 @@ spec:
         - name: synapse
           image: ghcr.io/element-hq/synapse:v1.167.0
           securityContext:
+            runAsNonRoot: true
             runAsUser: 991
             runAsGroup: 991
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           ports:
             - name: http
               containerPort: 8008
