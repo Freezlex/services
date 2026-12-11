@@ -16,7 +16,19 @@ restic encrypts and deduplicates client-side; rclone is only the transport to
 pCloud. Unlike a mirror (`rclone sync`), each run is a separate snapshot, so
 a deletion or corruption on the node does not destroy the offsite history.
 
+Transport: restic 0.20+ runs `rclone serve restic --stdio` (needs rclone
+>= 1.62) instead of `rclone serve http`. The old HTTP hop had a client-side
+timeout, which is what produced `Client.Timeout exceeded while awaiting
+headers` fatals on slow pCloud reads; over stdio there is no such timeout.
+If pCloud still throttles, lower `transfers`/`tpslimit` on the `pcloud`
+remote in `rclone.conf` (see `global/03-secrets.template.yaml`).
+
 Retention: 7 daily, 4 weekly, 6 monthly snapshots.
+
+Alerting: if `HEALTHCHECK_URL` is set in the `offsite-backup-creds` Secret
+(e.g. a https://healthchecks.io check URL), the job pings `/start`, the base
+URL on success and `/fail` on error. Create the check with a ~26h period and
+"grace period" of a few hours, since the first run can take much longer.
 
 ## Setup
 
@@ -107,9 +119,8 @@ hope, not a backup.
   single-node k3s uses SQLite (`/var/lib/rancher/k3s/server/db/state.db`), and
   `k3s etcd-snapshot` only works when k3s runs with embedded etcd
   (`--cluster-init`). Check which one you have before relying on either.
-- Nothing alerts when the job fails. Until there is monitoring, check
-  `kubectl get jobs -n backups` now and then, or add a ping to a
-  healthchecks-style URL at the end of the script.
+- Job success/failure is reported to the `HEALTHCHECK_URL` ping (see above);
+  without it, check `kubectl get jobs -n backups` now and then.
 - The backup pod can read every Secret and all data: keep the `backups`
   namespace free of anything else.
 - The node holds the pCloud token, so an attacker with root on the node could

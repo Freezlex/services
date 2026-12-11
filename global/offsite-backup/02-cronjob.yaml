@@ -12,7 +12,7 @@
 #
 #   1. export-secrets (init)  kubectl get secrets -A  -> tmpfs, never on disk
 #   2. rclone-bin     (init)  copies the rclone binary next to restic
-#   3. restic                 backup -> forget/prune -> (Sundays) check
+#   3. restic                 backup -> forget/prune -> (Sundays) check -> ping
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -50,8 +50,6 @@ spec:
             app: offsite-backup
         spec:
           serviceAccountName: backup-secrets-reader
-          # The API token is projected by hand into export-secrets only, so
-          # the container that talks to the internet never holds it.
           automountServiceAccountToken: false
           enableServiceLinks: false
           nodeSelector:
@@ -63,8 +61,6 @@ spec:
               type: RuntimeDefault
           initContainers:
             - name: export-secrets
-              # Any kubectl within one minor of the cluster works; this image
-              # is used because it ships a shell (registry.k8s.io/kubectl has none).
               image: alpine/k8s:1.32.0
               imagePullPolicy: IfNotPresent
               command:
@@ -78,7 +74,6 @@ spec:
                   grep -q '^kind: List' /staging/secrets.yaml
                   echo "Exported $(grep -c '^  kind: Secret' /staging/secrets.yaml) secrets"
               env:
-                # kubectl wants a writable HOME for its discovery cache
                 - name: HOME
                   value: /tmp
               resources:
@@ -122,7 +117,7 @@ spec:
                   mountPath: /tools
           containers:
             - name: restic
-              image: restic/restic:0.18.0
+              image: restic/restic:0.20.0
               imagePullPolicy: IfNotPresent
               command:
                 - /bin/sh
@@ -130,6 +125,25 @@ spec:
                 - |
                   set -eu
                   export PATH="/tools:$PATH"
+
+                  # healthchecks-style ping, disabled when HEALTHCHECK_URL is unset:
+                  # /start = job began, "" = success, /fail = error.
+                  HC="${HEALTHCHECK_URL:-}"
+                  ping() {
+                    [ -n "$HC" ] || return 0
+                    if command -v curl >/dev/null 2>&1; then
+                      curl -fsS --max-time 10 -o /dev/null "${HC}$1" || true
+                    else
+                      wget -q -T 10 -O /dev/null "${HC}$1" || true
+                    fi
+                  }
+                  on_exit() {
+                    rc=$?
+                    if [ "$rc" -ne 0 ]; then ping /fail; fi
+                    exit "$rc"
+                  }
+                  trap on_exit EXIT
+                  ping /start
 
                   # First run only: create the repository.
                   restic cat config >/dev/null 2>&1 || restic init
@@ -158,6 +172,7 @@ spec:
 
                   restic snapshots --latest 3
                   echo "Offsite backup OK"
+                  ping ""
               env:
                 - name: RESTIC_REPOSITORY
                   value: "rclone:pcloud:polarys-k8s-restic"
@@ -172,6 +187,12 @@ spec:
                   value: /config/rclone.conf
                 - name: TMPDIR
                   value: /tmp
+                - name: HEALTHCHECK_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: offsite-backup-creds
+                      key: HEALTHCHECK_URL
+                      optional: true
               resources:
                 requests:
                   memory: "256Mi"
