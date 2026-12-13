@@ -60,12 +60,6 @@ spec:
           restartPolicy: Always
           args:
             - dockerd
-            # Unix socket ONLY, shared with the runner container through the
-            # docker-sock emptyDir. Never expose the daemon on TCP: job
-            # containers share the pod network namespace, so a TCP listener
-            # would give every workflow unauthenticated docker API access
-            # (= node root via `docker run --privileged`). The pod's
-            # NetworkPolicy blocks anything leaving the cluster anyway.
             - -H
             - unix:///var/run/docker/docker.sock
           startupProbe:
@@ -87,13 +81,36 @@ spec:
               memory: "4Gi"
               cpu: "2000m"
           securityContext:
-            # dind needs privileged (or rootless dockerd/sysbox). Acceptable
-            # only because the socket is never exposed to job containers.
             privileged: true
           volumeMounts:
             - name: runner-data
               mountPath: /var/lib/docker
               subPath: dind
+            - name: docker-sock
+              mountPath: /var/run/docker
+        - name: fix-docker-socket
+          image: alpine:3.24
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              i=0
+              while [ ! -S /var/run/docker/docker.sock ]; do
+                i=$((i + 1))
+                if [ "$i" -gt 300 ]; then
+                  echo "docker.sock never appeared" >&2
+                  exit 1
+                fi
+                sleep 0.2
+              done
+              chgrp 1000 /var/run/docker/docker.sock
+              chmod 0660 /var/run/docker/docker.sock
+              echo "docker.sock is root:1000 mode 0660"
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+          volumeMounts:
             - name: docker-sock
               mountPath: /var/run/docker
 
