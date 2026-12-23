@@ -20,7 +20,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: booking
-          image: git.polarys.im/5t4rm9m0/redesigned-octo-enigma:23c83a3
+          image: git.polarys.im/5t4rm9m0/redesigned-octo-enigma:6eb3455
           imagePullPolicy: IfNotPresent
           env:
             - name: NEXT_PUBLIC_ACT2_DATE
